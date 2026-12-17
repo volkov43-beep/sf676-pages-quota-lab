@@ -1,0 +1,83 @@
+name: Static Pages qualification
+on:
+  push:
+    branches: [main]
+permissions: {}
+concurrency:
+  group: pages-lab
+  cancel-in-progress: false
+jobs:
+  source:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      pages: read
+    steps:
+      - name: Verify Pages source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$GITHUB_REPOSITORY" = volkov43-beep/sf676-pages-quota-lab
+          test "$(gh api "repos/$GITHUB_REPOSITORY/pages" --jq .build_type)" = workflow
+  build:
+    needs: source
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    permissions:
+      contents: read
+    outputs:
+      checksum: ${{ steps.digest.outputs.checksum }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: digest
+        name: Build and hash four synthetic files
+        run: |
+          mkdir "$RUNNER_TEMP/pages"
+          cp site/{index.html,main.js,style.css,mark.svg} "$RUNNER_TEMP/pages/"
+          cd "$RUNNER_TEMP/pages"
+          grep -F 'LAB-20261217-' index.html
+          sha256sum index.html main.js style.css mark.svg | tee "$RUNNER_TEMP/expected"
+          echo "checksum=$(sha256sum "$RUNNER_TEMP/expected" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: ${{ runner.temp }}/pages
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
+      - name: Verify HTTPS root and every published file
+        env:
+          EXPECTED: ${{ needs.build.outputs.checksum }}
+          SITE: ${{ steps.deployment.outputs.page_url }}
+        run: |
+          set -euo pipefail
+          test "${SITE%/}" = https://volkov43-beep.github.io/sf676-pages-quota-lab
+          cd "$RUNNER_TEMP"
+          get() {
+            code=$(curl -sSf --max-time 10 --proto '=https' -o "$2" -w '%{http_code}' "${SITE%/}/$1?run=$GITHUB_RUN_ID")
+            echo "HTTPS $code $2"
+            test "$code" = 200
+          }
+          for attempt in {1..8}; do
+            if get '' root && get index.html index.html && cmp -s root index.html; then
+              for file in main.js style.css mark.svg; do get "$file" "$file"; done
+              sha256sum index.html main.js style.css mark.svg | tee actual
+              if test "$(sha256sum actual | cut -d' ' -f1)" = "$EXPECTED"; then
+                echo "Verified $EXPECTED"
+                exit 0
+              fi
+            fi
+            sleep 5
+          done
+          exit 1
